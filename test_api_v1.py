@@ -545,3 +545,14 @@ def test_lost_report_reverse_match_and_notification(client, monkeypatch):
         headers={"Authorization": f"Bearer {alice_token}"},
     )
     assert after_resp.get_json()["unread_count"] == 0
+
+    # 5. Alice's /api/v1/my-items returns only Alice's reported lost item
+    my_resp = client.get(
+        "/api/v1/my-items",
+        headers={"Authorization": f"Bearer {alice_token}"},
+    )
+    assert my_resp.status_code == 200
+    my_data = my_resp.get_json()
+    assert my_data["total"] == 1
+    assert my_data["items"][0]["status"] == "lost"
+    assert my_data["items"][0]["reference_id"].startswith("LST-")

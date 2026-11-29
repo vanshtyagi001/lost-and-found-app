@@ -595,3 +595,21 @@ def mark_all_notifications_read(user):
     Notification.query.filter_by(user_id=user.id, is_read=False).update({"is_read": True})
     db.session.commit()
     return jsonify({"message": "All notifications marked as read."}), 200
+
+
+@api_v1.route("/my-items", methods=["GET"])
+@api_user_required
+def list_my_items(user):
+    """Returns lost and found items reported by the authenticated user, newest first."""
+    status = request.args.get("status", "").strip().lower()
+    query = Item.query.filter_by(user_id=user.id)
+    if status in ("lost", "found"):
+        query = query.filter(Item.status == status)
+    items = query.order_by(Item.timestamp.desc(), Item.id.desc()).limit(100).all()
+    serialized = [item_to_dict(item, _build_image_url(item.image_filename)) for item in items]
+    return jsonify({
+        "items": serialized,
+        "total": len(serialized),
+        "limit": 100,
+        "offset": 0,
+    }), 200
