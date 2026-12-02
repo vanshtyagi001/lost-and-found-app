@@ -556,3 +556,208 @@ def test_lost_report_reverse_match_and_notification(client, monkeypatch):
     assert my_data["total"] == 1
     assert my_data["items"][0]["status"] == "lost"
     assert my_data["items"][0]["reference_id"].startswith("LST-")
+
+
+def test_in_app_messaging_flow(client, monkeypatch):
+    monkeypatch.setattr(api_v1, "generate_description_gemini", lambda path: "Blue backpack.")
+    monkeypatch.setattr(services, "compare_descriptions_gemini", lambda d1, d2: 0.1)
+    monkeypatch.setattr(services, "compare_images_gemini", lambda p1, p2: 0.1)
+
+    alice_token = client.post(
+        "/api/v1/auth/register",
+        json={"name": "Alice", "email": "alice_chat@example.com", "password": "secret123"},
+    ).get_json()["token"]
+    bob_token = client.post(
+        "/api/v1/auth/register",
+        json={"name": "Bob", "email": "bob_chat@example.com", "password": "secret123"},
+    ).get_json()["token"]
+    charlie_token = client.post(
+        "/api/v1/auth/register",
+        json={"name": "Charlie", "email": "charlie_chat@example.com", "password": "secret123"},
+    ).get_json()["token"]
+
+    # Bob reports a found backpack
+    found_resp = client.post(
+        "/api/v1/report-found",
+        headers={"Authorization": f"Bearer {bob_token}"},
+        data={
+            "item_type": "Bag",
+            "location": "Main Library",
+            "contact_info": "bob@example.com",
+            "item_image": (_make_jpeg_bytes((10, 40, 120)), "bag.jpg"),
+        },
+        content_type="multipart/form-data",
+    )
+    assert found_resp.status_code == 201
+    item_id = found_resp.get_json()["item"]["id"]
+
+    # Bob cannot start a chat on his own item
+    self_chat = client.post(
+        "/api/v1/conversations",
+        headers={"Authorization": f"Bearer {bob_token}"},
+        json={"item_id": item_id},
+    )
+    assert self_chat.status_code == 400
+
+    # Alice starts a conversation with Bob about the item
+    conv_resp = client.post(
+        "/api/v1/conversations",
+        headers={"Authorization": f"Bearer {alice_token}"},
+        json={"item_id": item_id},
+    )
+    assert conv_resp.status_code == 201
+    conv_id = conv_resp.get_json()["conversation"]["id"]
+
+    # Calling again returns the same thread (200)
+    conv_again = client.post(
+        "/api/v1/conversations",
+        headers={"Authorization": f"Bearer {alice_token}"},
+        json={"item_id": item_id},
+    )
+    assert conv_again.status_code == 200
+    assert conv_again.get_json()["conversation"]["id"] == conv_id
+
+    # Alice sends a message
+    msg_resp = client.post(
+        f"/api/v1/conversations/{conv_id}/messages",
+        headers={"Authorization": f"Bearer {alice_token}"},
+        json={"body": "Hi Bob, does it have a keychain inside?"},
+    )
+    assert msg_resp.status_code == 201
+
+    # Bob sees unread_count == 1 in his inbox
+    bob_inbox = client.get(
+        "/api/v1/conversations",
+        headers={"Authorization": f"Bearer {bob_token}"},
+    )
+    assert bob_inbox.status_code == 200
+    assert len(bob_inbox.get_json()["conversations"]) == 1
+    assert bob_inbox.get_json()["conversations"][0]["unread_count"] == 1
+    assert bob_inbox.get_json()["conversations"][0]["other_user"]["name"] == "Alice"
+
+    # Non-participant Charlie is blocked with 403
+    charlie_get = client.get(
+        f"/api/v1/conversations/{conv_id}/messages",
+        headers={"Authorization": f"Bearer {charlie_token}"},
+    )
+    assert charlie_get.status_code == 403
+
+    # Bob opens the messages -> marks incoming message as read
+    bob_msgs = client.get(
+        f"/api/v1/conversations/{conv_id}/messages",
+        headers={"Authorization": f"Bearer {bob_token}"},
+    )
+    assert bob_msgs.status_code == 200
+    assert len(bob_msgs.get_json()["messages"]) == 1
+    assert bob_msgs.get_json()["conversation"]["unread_count"] == 0
+
+    # Bob replies
+    bob_reply = client.post(
+        f"/api/v1/conversations/{conv_id}/messages",
+        headers={"Authorization": f"Bearer {bob_token}"},
+        json={"body": "Yes! Meet at Library desk."},
+    )
+    assert bob_reply.status_code == 201
+    alice_inbox = client.get(
+        "/api/v1/conversations",
+        headers={"Authorization": f"Bearer {alice_token}"},
+    )
+    assert alice_inbox.get_json()["conversations"][0]["unread_count"] == 1
+
+
+def test_admin_settings_and_claim_flow(client, monkeypatch):
+    monkeypatch.setattr(api_v1, "generate_description_gemini", lambda path: "Silver MacBook Pro.")
+    monkeypatch.setattr(services, "compare_descriptions_gemini", lambda d1, d2: 0.1)
+    monkeypatch.setattr(services, "compare_images_gemini", lambda p1, p2: 0.1)
+
+    # 1. Default public settings have all switches enabled and claim active
+    settings_resp = client.get("/api/v1/settings")
+    assert settings_resp.status_code == 200
+    assert settings_resp.get_json() == {
+        "allow_direct_contact": True,
+        "allow_direct_chat": True,
+        "claim_to_admin_active": True,
+    }
+
+    # 2. Admin toggles Direct Contact & Direct Chat OFF
+    admin_token = client.post(
+        "/api/v1/admin/login",
+        json={"username": ADMIN_USERNAME, "password": ADMIN_PASSWORD},
+    ).get_json()["token"]
+    admin_headers = {"Authorization": f"Bearer {admin_token}"}
+
+    upd_resp = client.put(
+        "/api/v1/admin/settings",
+        headers=admin_headers,
+        json={"allow_direct_contact": False, "allow_direct_chat": False},
+    )
+    assert upd_resp.status_code == 200
+    assert upd_resp.get_json() == {
+        "allow_direct_contact": False,
+        "allow_direct_chat": False,
+        "claim_to_admin_active": True,
+    }
+
+    # 3. Finder reports item, Owner submits claim to Admin
+    finder_token = client.post(
+        "/api/v1/auth/register",
+        json={"name": "Finder", "email": "finder_claim@example.com", "password": "secret123"},
+    ).get_json()["token"]
+    owner_token = client.post(
+        "/api/v1/auth/register",
+        json={"name": "Owner", "email": "owner_claim@example.com", "password": "secret123"},
+    ).get_json()["token"]
+
+    found_resp = client.post(
+        "/api/v1/report-found",
+        headers={"Authorization": f"Bearer {finder_token}"},
+        data={
+            "item_type": "Electronics",
+            "location": "Cafeteria",
+            "contact_info": "9998887776",
+            "item_image": (_make_jpeg_bytes((180, 180, 180)), "mac.jpg"),
+        },
+        content_type="multipart/form-data",
+    )
+    assert found_resp.status_code == 201
+    item_id = found_resp.get_json()["item"]["id"]
+
+    # Owner claims item
+    claim_resp = client.post(
+        f"/api/v1/items/{item_id}/claim",
+        headers={"Authorization": f"Bearer {owner_token}"},
+        json={"proof_note": "Has a blue sticker on bottom and serial ending 9XZ."},
+    )
+    assert claim_resp.status_code == 201
+    claim_id = claim_resp.get_json()["claim"]["id"]
+
+    # Duplicate pending claim rejected with 409
+    dup_claim = client.post(
+        f"/api/v1/items/{item_id}/claim",
+        headers={"Authorization": f"Bearer {owner_token}"},
+        json={"proof_note": "Again"},
+    )
+    assert dup_claim.status_code == 409
+
+    # 4. Admin lists claims and approves -> owner gets notification
+    claims_list = client.get("/api/v1/admin/claims", headers=admin_headers)
+    assert claims_list.status_code == 200
+    assert len(claims_list.get_json()["claims"]) == 1
+    assert claims_list.get_json()["claims"][0]["claimant"]["email"] == "owner_claim@example.com"
+
+    decide_resp = client.post(
+        f"/api/v1/admin/claims/{claim_id}/decision",
+        headers=admin_headers,
+        json={"decision": "approved", "admin_note": "Verified! Collect from Security Desk."},
+    )
+    assert decide_resp.status_code == 200
+    assert decide_resp.get_json()["claim"]["status"] == "approved"
+
+    owner_notifs = client.get(
+        "/api/v1/notifications",
+        headers={"Authorization": f"Bearer {owner_token}"},
+    ).get_json()
+    assert owner_notifs["unread_count"] == 1
+    assert "Claim Approved" in owner_notifs["notifications"][0]["title"]
+
+

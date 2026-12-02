@@ -12,7 +12,7 @@ from config import (
     IMAGE_SIMILARITY_THRESHOLD,
     METADATA_SIMILARITY_THRESHOLD,
 )
-from models import Item, Notification, User, db
+from models import AppSettings, ChatMessage, ClaimRequest, Conversation, Item, Notification, User, db
 from services import (
     ITEM_TYPES,
     allowed_file,
@@ -122,6 +122,15 @@ def _build_image_url(filename):
     return url_for("uploaded_file", filename=filename, _external=True)
 
 
+def _get_app_settings():
+    settings = db.session.get(AppSettings, 1)
+    if not settings:
+        settings = AppSettings(id=1, allow_direct_contact=True, allow_direct_chat=True)
+        db.session.add(settings)
+        db.session.commit()
+    return settings
+
+
 @api_v1.route("/health", methods=["GET"])
 def health():
     """Lightweight health and configuration endpoint (also wakes Render cold starts)."""
@@ -134,6 +143,7 @@ def health():
             "description": DESCRIPTION_SIMILARITY_THRESHOLD,
             "image": IMAGE_SIMILARITY_THRESHOLD,
         },
+        "settings": _get_app_settings().to_dict(),
         "timestamp": datetime.utcnow().isoformat() + "Z",
     }), 200
 
@@ -535,6 +545,15 @@ def admin_delete_item(item_id):
         Notification.query.filter(
             (Notification.found_item_id == item.id) | (Notification.lost_item_id == item.id)
         ).delete(synchronize_session=False)
+        conv_ids = [c.id for c in Conversation.query.filter_by(item_id=item.id).all()]
+        if conv_ids:
+            ChatMessage.query.filter(ChatMessage.conversation_id.in_(conv_ids)).delete(
+                synchronize_session=False
+            )
+            Conversation.query.filter(Conversation.id.in_(conv_ids)).delete(
+                synchronize_session=False
+            )
+        ClaimRequest.query.filter_by(item_id=item.id).delete(synchronize_session=False)
         db.session.delete(item)
         db.session.commit()
         return jsonify({"message": f"Item #{item_id} deleted successfully."}), 200
@@ -556,6 +575,9 @@ def admin_clear_all():
             if delete_item_image(item.image_filename, upload_folder):
                 deleted_files_count += 1
 
+        ClaimRequest.query.delete()
+        ChatMessage.query.delete()
+        Conversation.query.delete()
         Notification.query.delete()
         num_deleted = Item.query.delete()
         db.session.commit()
@@ -629,4 +651,261 @@ def list_my_items(user):
         "total": len(serialized),
         "limit": 100,
         "offset": 0,
+    }), 200
+
+
+def _serialize_conversation(conv, current_user):
+    other_id = conv.owner_user_id if conv.starter_user_id == current_user.id else conv.starter_user_id
+    other_user = db.session.get(User, other_id)
+    item = db.session.get(Item, conv.item_id)
+    last_msg = (
+        ChatMessage.query.filter_by(conversation_id=conv.id)
+        .order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
+        .first()
+    )
+    unread_count = ChatMessage.query.filter(
+        ChatMessage.conversation_id == conv.id,
+        ChatMessage.sender_id != current_user.id,
+        ChatMessage.is_read == False,  # noqa: E712
+    ).count()
+    return {
+        "id": conv.id,
+        "item_id": conv.item_id,
+        "other_user": {
+            "id": other_user.id,
+            "name": other_user.name,
+            "avatar_url": other_user.avatar_url,
+        } if other_user else None,
+        "item": item_to_dict(item, _build_image_url(item.image_filename)) if item else None,
+        "last_message": last_msg.to_dict() if last_msg else None,
+        "unread_count": unread_count,
+        "updated_at": conv.updated_at.isoformat() + "Z" if conv.updated_at else None,
+    }
+
+
+@api_v1.route("/conversations", methods=["POST"])
+@api_user_required
+def start_or_get_conversation(user):
+    """Creates or returns an existing 1-to-1 conversation for an item."""
+    data = request.get_json(silent=True) or {}
+    item_id = data.get("item_id")
+    if item_id is None:
+        return jsonify({"error": "item_id is required."}), 400
+    try:
+        item_id = int(item_id)
+    except (TypeError, ValueError):
+        return jsonify({"error": "Invalid item_id."}), 400
+
+    item = db.session.get(Item, item_id)
+    if not item:
+        return jsonify({"error": "Item not found."}), 404
+    if item.user_id is None:
+        return jsonify({"error": "This reporter doesn't have an in-app chat account—use Contact instead."}), 400
+    if item.user_id == user.id:
+        return jsonify({"error": "You cannot start a chat about your own item."}), 400
+
+    conv = Conversation.query.filter_by(item_id=item.id, starter_user_id=user.id).first()
+    created = False
+    if not conv:
+        conv = Conversation(
+            item_id=item.id,
+            starter_user_id=user.id,
+            owner_user_id=item.user_id,
+        )
+        db.session.add(conv)
+        db.session.commit()
+        created = True
+
+    return jsonify({"conversation": _serialize_conversation(conv, user)}), 201 if created else 200
+
+
+@api_v1.route("/conversations", methods=["GET"])
+@api_user_required
+def list_conversations(user):
+    """Lists conversations involving the authenticated user, sorted by updated_at DESC."""
+    convs = (
+        Conversation.query.filter(
+            (Conversation.starter_user_id == user.id) | (Conversation.owner_user_id == user.id)
+        )
+        .order_by(Conversation.updated_at.desc(), Conversation.id.desc())
+        .all()
+    )
+    return jsonify({
+        "conversations": [_serialize_conversation(c, user) for c in convs],
+    }), 200
+
+
+@api_v1.route("/conversations/<int:conv_id>/messages", methods=["GET"])
+@api_user_required
+def get_conversation_messages(user, conv_id):
+    """Returns chronological messages for a conversation and marks incoming messages as read."""
+    conv = db.session.get(Conversation, conv_id)
+    if not conv:
+        return jsonify({"error": "Conversation not found."}), 404
+    if user.id not in (conv.starter_user_id, conv.owner_user_id):
+        return jsonify({"error": "Access denied."}), 403
+
+    ChatMessage.query.filter(
+        ChatMessage.conversation_id == conv.id,
+        ChatMessage.sender_id != user.id,
+        ChatMessage.is_read == False,  # noqa: E712
+    ).update({"is_read": True}, synchronize_session=False)
+    db.session.commit()
+
+    messages = (
+        ChatMessage.query.filter_by(conversation_id=conv.id)
+        .order_by(ChatMessage.created_at.asc(), ChatMessage.id.asc())
+        .all()
+    )
+    return jsonify({
+        "conversation": _serialize_conversation(conv, user),
+        "messages": [m.to_dict() for m in messages],
+    }), 200
+
+
+@api_v1.route("/conversations/<int:conv_id>/messages", methods=["POST"])
+@api_user_required
+def send_conversation_message(user, conv_id):
+    """Sends a new message in a conversation and bumps updated_at."""
+    conv = db.session.get(Conversation, conv_id)
+    if not conv:
+        return jsonify({"error": "Conversation not found."}), 404
+    if user.id not in (conv.starter_user_id, conv.owner_user_id):
+        return jsonify({"error": "Access denied."}), 403
+
+    data = request.get_json(silent=True) or {}
+    body = (data.get("body") or "").strip()
+    if not body:
+        return jsonify({"error": "Message body cannot be empty."}), 400
+
+    msg = ChatMessage(
+        conversation_id=conv.id,
+        sender_id=user.id,
+        body=body,
+    )
+    conv.updated_at = datetime.utcnow()
+    db.session.add(msg)
+    db.session.commit()
+
+    return jsonify({"message": msg.to_dict()}), 201
+
+
+def _serialize_claim(claim):
+    item = db.session.get(Item, claim.item_id)
+    claimant = db.session.get(User, claim.claimant_user_id)
+    return {
+        "id": claim.id,
+        "item_id": claim.item_id,
+        "proof_note": claim.proof_note,
+        "status": claim.status,
+        "admin_note": claim.admin_note,
+        "created_at": claim.created_at.isoformat() + "Z" if claim.created_at else None,
+        "item": item_to_dict(item, _build_image_url(item.image_filename)) if item else None,
+        "claimant": {
+            "id": claimant.id,
+            "name": claimant.name,
+            "email": claimant.email,
+            "phone": claimant.phone,
+        } if claimant else None,
+    }
+
+
+@api_v1.route("/settings", methods=["GET"])
+def get_public_settings():
+    """Returns global admin-controlled item interaction settings."""
+    return jsonify(_get_app_settings().to_dict()), 200
+
+
+@api_v1.route("/admin/settings", methods=["PUT"])
+@api_admin_required
+def update_admin_settings():
+    """Updates global item interaction switches (Direct Contact & Direct Chat)."""
+    data = request.get_json(silent=True) or {}
+    settings = _get_app_settings()
+    if "allow_direct_contact" in data:
+        settings.allow_direct_contact = bool(data["allow_direct_contact"])
+    if "allow_direct_chat" in data:
+        settings.allow_direct_chat = bool(data["allow_direct_chat"])
+    settings.updated_at = datetime.utcnow()
+    db.session.commit()
+    return jsonify(settings.to_dict()), 200
+
+
+@api_v1.route("/items/<int:item_id>/claim", methods=["POST"])
+@api_user_required
+def submit_item_claim(user, item_id):
+    """Submits a product claim to the Admin for verification (always active)."""
+    item = db.session.get(Item, item_id)
+    if not item:
+        return jsonify({"error": "Item not found."}), 404
+    if item.user_id is not None and item.user_id == user.id:
+        return jsonify({"error": "You cannot claim your own reported item."}), 400
+
+    data = request.get_json(silent=True) or {}
+    proof_note = (data.get("proof_note") or "").strip()
+    if not proof_note:
+        return jsonify({"error": "Please provide identifying details to verify your claim."}), 400
+
+    existing = ClaimRequest.query.filter_by(
+        item_id=item.id,
+        claimant_user_id=user.id,
+        status="pending",
+    ).first()
+    if existing:
+        return jsonify({"error": "You already have a pending claim for this item."}), 409
+
+    claim = ClaimRequest(
+        item_id=item.id,
+        claimant_user_id=user.id,
+        proof_note=proof_note,
+        status="pending",
+    )
+    db.session.add(claim)
+    db.session.commit()
+    return jsonify({
+        "message": "Claim submitted to Admin for verification.",
+        "claim": _serialize_claim(claim),
+    }), 201
+
+
+@api_v1.route("/admin/claims", methods=["GET"])
+@api_admin_required
+def admin_list_claims():
+    """Lists all product claims newest first for Admin review."""
+    claims = ClaimRequest.query.order_by(ClaimRequest.created_at.desc(), ClaimRequest.id.desc()).all()
+    return jsonify({"claims": [_serialize_claim(c) for c in claims]}), 200
+
+
+@api_v1.route("/admin/claims/<int:claim_id>/decision", methods=["POST"])
+@api_admin_required
+def admin_decide_claim(claim_id):
+    """Approves or rejects a claim and notifies the claimant."""
+    claim = db.session.get(ClaimRequest, claim_id)
+    if not claim:
+        return jsonify({"error": "Claim not found."}), 404
+
+    data = request.get_json(silent=True) or {}
+    decision = (data.get("decision") or "").strip().lower()
+    if decision not in ("approved", "rejected"):
+        return jsonify({"error": "Decision must be 'approved' or 'rejected'."}), 400
+
+    admin_note = (data.get("admin_note") or "").strip() or None
+    claim.status = decision
+    claim.admin_note = admin_note
+    claim.updated_at = datetime.utcnow()
+
+    item = db.session.get(Item, claim.item_id)
+    item_label = f"{item.item_type} ({item.reference_id or f'#{item.id}'})" if item else f"Item #{claim.item_id}"
+    notif = Notification(
+        user_id=claim.claimant_user_id,
+        found_item_id=item.id if item else None,
+        title=f"Claim {decision.capitalize()}: {item_label}",
+        message=admin_note or f"Your claim for {item_label} was {decision} by the admin.",
+    )
+    db.session.add(notif)
+    db.session.commit()
+
+    return jsonify({
+        "message": f"Claim #{claim.id} {decision}.",
+        "claim": _serialize_claim(claim),
     }), 200
