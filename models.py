@@ -115,3 +115,60 @@ class Notification(db.Model):
             "created_at": self.created_at.isoformat() + "Z" if self.created_at else None,
             "found_item": found_item,
         }
+
+
+class Conversation(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    item_id = db.Column(db.Integer, db.ForeignKey("item.id"), nullable=False, index=True)
+    starter_user_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False, index=True)
+    owner_user_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False, index=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, index=True)
+
+    __table_args__ = (
+        db.UniqueConstraint("item_id", "starter_user_id", name="uq_conversation_item_starter"),
+    )
+
+
+class ChatMessage(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    conversation_id = db.Column(db.Integer, db.ForeignKey("conversation.id"), nullable=False, index=True)
+    sender_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False, index=True)
+    body = db.Column(db.Text, nullable=False)
+    is_read = db.Column(db.Boolean, default=False, nullable=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, index=True)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "conversation_id": self.conversation_id,
+            "sender_id": self.sender_id,
+            "body": self.body,
+            "is_read": self.is_read,
+            "created_at": self.created_at.isoformat() + "Z" if self.created_at else None,
+        }
+
+
+class AppSettings(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    allow_direct_contact = db.Column(db.Boolean, default=True, nullable=False)
+    allow_direct_chat = db.Column(db.Boolean, default=True, nullable=False)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    def to_dict(self):
+        return {
+            "allow_direct_contact": self.allow_direct_contact,
+            "allow_direct_chat": self.allow_direct_chat,
+            "claim_to_admin_active": True,
+        }
+
+
+class ClaimRequest(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    item_id = db.Column(db.Integer, db.ForeignKey("item.id"), nullable=False, index=True)
+    claimant_user_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False, index=True)
+    proof_note = db.Column(db.Text, nullable=False)
+    status = db.Column(db.String(20), default="pending", nullable=False, index=True)
+    admin_note = db.Column(db.Text, nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, index=True)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
