@@ -416,6 +416,8 @@ def item_to_dict(item, image_url=None):
         "image_url": image_url,
         "ai_description": item.ai_description,
         "contact_info": item.contact_info,
+        "latitude": item.latitude,
+        "longitude": item.longitude,
         "timestamp": item.timestamp.isoformat() + "Z" if item.timestamp else None,
     }
 

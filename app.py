@@ -83,6 +83,10 @@ def _ensure_user_profile_columns():
         if "reference_id" not in existing_item_cols:
             db.session.execute(text('ALTER TABLE item ADD COLUMN reference_id VARCHAR(32)'))
             db.session.execute(text('CREATE UNIQUE INDEX IF NOT EXISTS ix_item_reference_id ON item (reference_id)'))
+        if "latitude" not in existing_item_cols:
+            db.session.execute(text('ALTER TABLE item ADD COLUMN latitude DOUBLE PRECISION'))
+        if "longitude" not in existing_item_cols:
+            db.session.execute(text('ALTER TABLE item ADD COLUMN longitude DOUBLE PRECISION'))
 
     db.session.commit()
 

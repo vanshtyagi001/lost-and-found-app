@@ -59,6 +59,15 @@ def _verify_user_token(token):
         return None
 
 
+def _parse_optional_float(raw):
+    if raw is None or str(raw).strip() == "":
+        return None
+    try:
+        return float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+
+
 def _get_optional_user():
     """Returns the authenticated User if a valid Bearer token is provided, else None."""
     auth_header = request.headers.get("Authorization", "")
@@ -182,6 +191,8 @@ def report_found():
     color = (request.form.get("color") or "").strip() or None
     brand = (request.form.get("brand") or "").strip() or None
     user_description = (request.form.get("description") or "").strip()
+    latitude = _parse_optional_float(request.form.get("latitude"))
+    longitude = _parse_optional_float(request.form.get("longitude"))
 
     if not all([item_type, location, contact_info]):
         return jsonify({"error": "item_type, location, and contact_info are required."}), 400
@@ -216,6 +227,8 @@ def report_found():
             ai_description=ai_description,
             contact_info=contact_info,
             user_id=current_user.id if current_user else None,
+            latitude=latitude,
+            longitude=longitude,
         )
         db.session.add(new_item)
         db.session.commit()
@@ -300,6 +313,8 @@ def search_lost():
     color = (request.form.get("color") or "").strip().lower()
     brand = (request.form.get("brand") or "").strip().lower()
     user_description = (request.form.get("description") or "").strip()
+    latitude = _parse_optional_float(request.form.get("latitude"))
+    longitude = _parse_optional_float(request.form.get("longitude"))
     current_user = _get_optional_user()
     contact_info = (request.form.get("contact_info") or "").strip()
     if not contact_info and current_user:
@@ -339,6 +354,8 @@ def search_lost():
             ai_description=lost_ai_description or None,
             contact_info=contact_info,
             user_id=current_user.id if current_user else None,
+            latitude=latitude,
+            longitude=longitude,
         )
         db.session.add(lost_item)
         db.session.commit()

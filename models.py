@@ -27,9 +27,11 @@ class Item(db.Model):
     ai_description = db.Column(db.Text, nullable=True)
     contact_info = db.Column(db.String(200), nullable=False) # WARNING: Store securely in real app
     user_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=True, index=True)
+    latitude = db.Column(db.Float, nullable=True)
+    longitude = db.Column(db.Float, nullable=True)
     timestamp = db.Column(db.DateTime, default=datetime.utcnow)
 
-    def __init__(self, status=None, item_type=None, location=None, image_filename=None, contact_info=None, color=None, brand=None, ai_description=None, user_id=None, reference_id=None, timestamp=None, **kwargs):
+    def __init__(self, status=None, item_type=None, location=None, image_filename=None, contact_info=None, color=None, brand=None, ai_description=None, user_id=None, reference_id=None, latitude=None, longitude=None, timestamp=None, **kwargs):
         super().__init__(**kwargs)
         self.status = status
         self.item_type = item_type
@@ -40,6 +42,8 @@ class Item(db.Model):
         self.brand = brand
         self.ai_description = ai_description
         self.user_id = user_id
+        self.latitude = latitude
+        self.longitude = longitude
         self.reference_id = reference_id or generate_item_reference_id(status)
         if timestamp is not None:
             self.timestamp = timestamp
